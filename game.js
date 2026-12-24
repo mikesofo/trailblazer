@@ -138,6 +138,23 @@ const AU = {
     this.dly = ac.createDelay(); this.dly.delayTime.value = 0.1875;
     const fb = ac.createGain(); fb.gain.value = 0.35; this.dly.connect(fb); fb.connect(this.dly);
     this.dly.connect(this.mus);
+    // distorted guitar bus
+    const shaper = ac.createWaveShaper(), curve = new Float32Array(1024);
+    for (let i = 0; i < 1024; i++) { const x = i / 512 - 1; curve[i] = Math.tanh(x * 18) * 0.9; }
+    shaper.curve = curve; shaper.oversample = '4x';
+    this.gtr = ac.createGain(); this.gtr.gain.value = 0.9;
+    this.gtrF = ac.createBiquadFilter(); this.gtrF.type = 'lowpass'; this.gtrF.frequency.value = 2000; this.gtrF.Q.value = 0.8;
+    const cab = ac.createBiquadFilter(); cab.type = 'peaking'; cab.frequency.value = 900; cab.gain.value = -6;
+    const gOut = ac.createGain(); gOut.gain.value = 0.22;
+    this.gtr.connect(shaper); shaper.connect(this.gtrF); this.gtrF.connect(cab); cab.connect(gOut); gOut.connect(this.mus);
+    // lead bus: distortion + delay
+    const ls = ac.createWaveShaper(), lc = new Float32Array(1024);
+    for (let i = 0; i < 1024; i++) { const x = i / 512 - 1; lc[i] = Math.tanh(x * 6); }
+    ls.curve = lc; this.lead = ac.createGain();
+    const lf = ac.createBiquadFilter(); lf.type = 'lowpass'; lf.frequency.value = 4500;
+    const lo = ac.createGain(); lo.gain.value = 0.35;
+    this.lead.connect(ls); ls.connect(lf); lf.connect(lo); lo.connect(this.mus); lo.connect(this.dly);
+    this.dly.delayTime.value = 60 / 170 * 0.75;
     this.next = ac.currentTime + 0.1;
     setInterval(() => this.sched(), 25);
   },
@@ -159,35 +176,73 @@ const AU = {
     const ac = this.ac;
     while (this.next < ac.currentTime + 0.12) {
       if (this.musicOn) this.playStep(this.step, this.next);
-      this.step++; this.next += 0.125;
+      this.step++; this.next += 60 / 170 / 4;
     }
   },
   playStep(s, t) {
-    const prog = [[45, 52, 57, 60], [41, 48, 53, 57], [43, 50, 55, 59], [40, 47, 52, 56]];
-    const chord = prog[(s >> 5) & 3], i = s & 31;
-    const hz = m => 440 * Math.pow(2, (m - 69) / 12);
-    const note = (m, dur, type, vol, dest, cut) => {
-      const o = ac().createOscillator(), g = ac().createGain(), f = ac().createBiquadFilter();
-      o.type = type; o.frequency.value = hz(m); f.type = 'lowpass'; f.frequency.setValueAtTime(cut, t);
-      f.frequency.exponentialRampToValueAtTime(200, t + dur);
-      g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-      o.connect(f); f.connect(g); g.connect(dest); o.start(t); o.stop(t + dur + 0.05);
-    };
-    const ac = () => this.ac;
-    if (i % 2 === 0) note(chord[0] - 12 + (i % 8 === 6 ? 12 : 0), 0.22, 'sawtooth', 0.35, this.mus, 1200);
-    const arp = [0, 1, 2, 3, 2, 1, 3, 2];
-    note(chord[arp[i % 8]] + 12, 0.18, 'square', 0.09, this.dly, 3000);
-    if (i % 8 === 0) { // kick
-      const o = this.ac.createOscillator(), g = this.ac.createGain();
-      o.frequency.setValueAtTime(150, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.15);
-      g.gain.setValueAtTime(0.6, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
-      o.connect(g); g.connect(this.mus); o.start(t); o.stop(t + 0.25);
+    // Power metal, 170 bpm, 16th steps. Am - F - G - Em/E ... epic progression
+    const ac = this.ac, hz = m => 440 * Math.pow(2, (m - 69) / 12);
+    const bar = (s >> 4) % 8, i = s & 15;
+    const roots = [45, 41, 43, 40, 45, 41, 38, 40];           // A F G E A F D E
+    const root = roots[bar];
+    // guitar: gallop (8th + two 16ths) palm-muted power chords, open chord on bar start
+    const gallop = [1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1];
+    if (gallop[i]) {
+      const open = i === 0, dur = open ? 0.5 : 0.08;
+      for (const iv of [0, 7, 12]) for (const det of [-6, 6]) {
+        const o = ac.createOscillator(); o.type = 'sawtooth'; o.frequency.value = hz(root - 12 + iv); o.detune.value = det;
+        const g = ac.createGain(); g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        o.connect(g); g.connect(this.gtr); o.start(t); o.stop(t + dur + 0.02);
+      }
+      this.gtrF.frequency.setValueAtTime(open ? 3500 : 1400, t);
     }
-    if (i % 4 === 2) { // hat
-      const n = this.ac.createBufferSource(), f = this.ac.createBiquadFilter(), g = this.ac.createGain();
-      n.buffer = this.noiseBuf; f.type = 'highpass'; f.frequency.value = 7000;
-      g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
-      n.connect(f); f.connect(g); g.connect(this.mus); n.start(t, Math.random()); n.stop(t + 0.06);
+    // lead melody (2-bar phrases, heroic minor)
+    const mel = [
+      [69, 0, 71, 72, 0, 71, 69, 0, 76, 0, 74, 72, 71, 0, 72, 74],
+      [72, 0, 0, 69, 0, 72, 77, 0, 76, 0, 74, 0, 72, 0, 71, 0],
+      [71, 0, 72, 74, 0, 72, 71, 0, 79, 0, 77, 76, 74, 0, 72, 71],
+      [71, 0, 0, 0, 68, 0, 71, 0, 76, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    const m = mel[bar % 4][i];
+    if (m && s >= 64) {
+      let len = 1; while (i + len < 16 && !mel[bar % 4][i + len] && len < 4) len++;
+      const dur = len * 0.088 + 0.05;
+      const o = ac.createOscillator(); o.type = 'sawtooth'; o.frequency.value = hz(m);
+      const vib = ac.createOscillator(), vg = ac.createGain(); vib.frequency.value = 6; vg.gain.value = len > 1 ? 7 : 0;
+      vib.connect(vg); vg.connect(o.detune);
+      const o2 = ac.createOscillator(); o2.type = 'square'; o2.frequency.value = hz(m + 12) ; 
+      const g2 = ac.createGain(); g2.gain.value = 0.25; o2.connect(g2);
+      const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.13, t + 0.01);
+      g.gain.setValueAtTime(0.13, t + dur - 0.04); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      o.connect(g); g2.connect(g); g.connect(this.lead);
+      [o, o2, vib].forEach(x => { x.start(t); x.stop(t + dur + 0.02); });
+    }
+    // drums: double bass 16ths, snare on 2 & 4, ride 8ths, crash on bar 1
+    const kick = () => {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.frequency.setValueAtTime(130, t); o.frequency.exponentialRampToValueAtTime(45, t + 0.06);
+      g.gain.setValueAtTime(0.55, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+      o.connect(g); g.connect(this.mus); o.start(t); o.stop(t + 0.1);
+    };
+    const noise = (hp, vol, dur, type = 'highpass') => {
+      const n = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+      n.buffer = this.noiseBuf; f.type = type; f.frequency.value = hp;
+      g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      n.connect(f); f.connect(g); g.connect(this.mus); n.start(t, Math.random()); n.stop(t + dur + 0.02);
+    };
+    if (s >= 32 || i % 4 === 0) kick();
+    if (i === 4 || i === 12) {
+      noise(1800, 0.45, 0.16, 'bandpass');
+      const o = ac.createOscillator(), g = ac.createGain(); o.type = 'triangle';
+      o.frequency.setValueAtTime(220, t); o.frequency.exponentialRampToValueAtTime(140, t + 0.08);
+      g.gain.setValueAtTime(0.3, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.1); o.connect(g); g.connect(this.mus); o.start(t); o.stop(t + 0.12);
+    }
+    if (i % 2 === 0) noise(8000, 0.06, 0.05);
+    if (i === 0 && bar % 2 === 0) noise(5000, 0.25, 1.2);
+    // bass follows root
+    if (gallop[i]) {
+      const o = ac.createOscillator(), g = ac.createGain(); o.type = 'triangle'; o.frequency.value = hz(root - 24);
+      g.gain.setValueAtTime(0.35, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.1); o.connect(g); g.connect(this.mus); o.start(t); o.stop(t + 0.12);
     }
   },
 };
@@ -411,8 +466,9 @@ function drawRow(r) {
   const row = grid[r], pulse = 0.6 + 0.4 * Math.sin(time * 6 - r * 0.5);
   const TH = 0.35;
   for (let l = 0; l < 5; l++) {
-    const t = row[l]; if (t === T.H) continue;
+    const t = row[l];
     const x0 = l - 2.5, x1 = x0 + 1;
+    if (t === T.H) { drawHole(r, l, z0, z1, fog, pulse); continue; }
     let base;
     if (t === T.N) base = ((r + l) & 1) ? th.a : th.b;
     else if (t === T.E) base = [230, 230, 240];
@@ -455,6 +511,27 @@ function drawRow(r) {
       ctx.restore();
     }
   }
+}
+
+function drawHole(r, l, z0, z1, fog, pulse) {
+  if (r >= COURSES[course].len + 50) return;
+  const x0 = l - 2.5, x1 = x0 + 1, hc = [255, 40, 30];
+  const a = P(x0, 0, z0), b = P(x1, 0, z0), c = P(x1, 0, z1), d = P(x0, 0, z1);
+  // pit: dark interior with red glow from below
+  const pg = ctx.createLinearGradient(0, c[1], 0, a[1]);
+  pg.addColorStop(0, rgb(mix([40, 0, 0], th.sky[2], fog), 0.95)); pg.addColorStop(1, rgb(mix([5, 0, 0], th.sky[2], fog), 0.95));
+  ctx.fillStyle = pg; quad(a, b, c, d); ctx.fill();
+  // hazard rim
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  quad(a, b, c, d);
+  ctx.strokeStyle = rgb(hc, 0.25 * (1 - fog)); ctx.lineWidth = Math.max(2, a[2] * 0.09); ctx.stroke();
+  ctx.strokeStyle = rgb([255, 120, 90], (0.6 + 0.4 * pulse) * (1 - fog)); ctx.lineWidth = Math.max(1, a[2] * 0.025); ctx.stroke();
+  // warning stripes inside, on the far edge
+  if (a[2] > 30) {
+    ctx.fillStyle = rgb([255, 120, 40], 0.35 * (1 - fog));
+    for (let i = 0; i < 4; i++) { const u = x0 + 0.1 + i * 0.22; quad(P(u, 0, z1 - 0.12), P(u + 0.11, 0, z1 - 0.12), P(u + 0.11, 0, z1 - 0.02), P(u, 0, z1 - 0.02)); ctx.fill(); }
+  }
+  ctx.restore();
 }
 
 function drawBall() {
