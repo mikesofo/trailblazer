@@ -176,48 +176,61 @@ const AU = {
     const ac = this.ac;
     while (this.next < ac.currentTime + 0.12) {
       if (this.musicOn) this.playStep(this.step, this.next);
-      this.step++; this.next += 60 / 170 / 4;
+      this.step++; this.next += this.stepDur || 0.14;
     }
   },
+  buildSong() {
+    // Grieg - In the Hall of the Mountain King (public domain), metal arrangement.
+    // Notes in eighths: [midi, len]. Roots per half bar.
+    const A = [[59,1],[61,1],[62,1],[64,1],[66,1],[62,1],[66,2], [65,1],[61,1],[65,2],[64,1],[60,1],[64,2],
+               [59,1],[61,1],[62,1],[64,1],[66,1],[62,1],[66,1],[71,1], [69,1],[66,1],[62,1],[66,1],[69,4]];
+    const Ar = [47,47, 49,48, 47,47, 50,42];
+    const B = [[66,1],[68,1],[70,1],[71,1],[73,1],[70,1],[73,2], [74,1],[70,1],[74,2],[73,1],[70,1],[73,2],
+               [66,1],[68,1],[70,1],[71,1],[73,1],[70,1],[73,1],[78,1], [76,1],[73,1],[70,1],[73,1],[76,4]];
+    const Br = [42,42, 50,49, 42,42, 45,42];
+    // sections: [phrase, roots, bpm, style]  style: 0 intro, 1 gallop, 2 double-bass, 3 twin-lead finale
+    const plan = [[A,Ar,105,0],[A,Ar,118,0],[A,Ar,130,1],[B,Br,138,1],[A,Ar,146,1],[B,Br,154,2],
+                  [A,Ar,164,2],[B,Br,174,2],[A,Ar,186,3],[B,Br,196,3],[A,Ar,206,3],[null,[47,47,47,47,47,47,47,47],206,4]];
+    const song = [];
+    for (const [ph, rt, bpm, st] of plan) {
+      const steps = []; for (let k = 0; k < 64; k++) steps.push({ m: 0, len: 0, root: rt[k >> 3], bpm, st, k });
+      if (ph) { let pos = 0; for (const [m, l] of ph) { steps[pos].m = m; steps[pos].len = l * 2; pos += l * 2; } }
+      song.push(...steps);
+    }
+    this.song = song; this.loopFrom = 64 * 2;
+  },
   playStep(s, t) {
-    // Power metal, 170 bpm, 16th steps. Am - F - G - Em/E ... epic progression
     const ac = this.ac, hz = m => 440 * Math.pow(2, (m - 69) / 12);
-    const bar = (s >> 4) % 8, i = s & 15;
-    const roots = [45, 41, 43, 40, 45, 41, 38, 40];           // A F G E A F D E
-    const root = roots[bar];
-    // guitar: gallop (8th + two 16ths) palm-muted power chords, open chord on bar start
-    const gallop = [1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1];
-    if (gallop[i]) {
-      const open = i === 0, dur = open ? 0.5 : 0.08;
-      for (const iv of [0, 7, 12]) for (const det of [-6, 6]) {
-        const o = ac.createOscillator(); o.type = 'sawtooth'; o.frequency.value = hz(root - 12 + iv); o.detune.value = det;
-        const g = ac.createGain(); g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-        o.connect(g); g.connect(this.gtr); o.start(t); o.stop(t + dur + 0.02);
-      }
-      this.gtrF.frequency.setValueAtTime(open ? 3500 : 1400, t);
+    if (!this.song) this.buildSong();
+    const idx = s < this.song.length ? s : this.loopFrom + (s - this.song.length) % (this.song.length - this.loopFrom);
+    const e = this.song[idx], i = e.k & 15, st = e.st, root = e.root, sx = 60 / e.bpm / 4;
+    this.stepDur = sx;
+    const voice = (m, dur, vol, bus, type = 'sawtooth', det = 0) => {
+      const o = ac.createOscillator(); o.type = type; o.frequency.value = hz(m); o.detune.value = det;
+      const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+      g.gain.setValueAtTime(vol, t + Math.max(0.01, dur - 0.03)); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      o.connect(g); g.connect(bus); o.start(t); o.stop(t + dur + 0.02); return o;
+    };
+    // rhythm guitar
+    const gal = [1, 0, 1, 1];
+    let hitG = false, gDur = sx * 0.9;
+    if (st === 0) hitG = (e.k & 7) === 0, gDur = sx * 7;
+    else if (st === 4) hitG = e.k % 16 === 0, gDur = sx * 15;
+    else hitG = gal[i & 3] === 1;
+    if (hitG) {
+      for (const iv of [0, 7, 12]) for (const d of [-7, 7]) voice(root + iv, gDur, st === 0 ? 0.06 : 0.11, this.gtr, 'sawtooth', d);
+      this.gtrF.frequency.setValueAtTime(gDur > sx * 2 ? 3600 : 1500, t);
+      voice(root - 12, Math.min(gDur, sx * 1.5), 0.32, this.mus, 'triangle');
     }
-    // lead melody (2-bar phrases, heroic minor)
-    const mel = [
-      [69, 0, 71, 72, 0, 71, 69, 0, 76, 0, 74, 72, 71, 0, 72, 74],
-      [72, 0, 0, 69, 0, 72, 77, 0, 76, 0, 74, 0, 72, 0, 71, 0],
-      [71, 0, 72, 74, 0, 72, 71, 0, 79, 0, 77, 76, 74, 0, 72, 71],
-      [71, 0, 0, 0, 68, 0, 71, 0, 76, 0, 0, 0, 0, 0, 0, 0],
-    ];
-    const m = mel[bar % 4][i];
-    if (m && s >= 64) {
-      let len = 1; while (i + len < 16 && !mel[bar % 4][i + len] && len < 4) len++;
-      const dur = len * 0.088 + 0.05;
-      const o = ac.createOscillator(); o.type = 'sawtooth'; o.frequency.value = hz(m);
-      const vib = ac.createOscillator(), vg = ac.createGain(); vib.frequency.value = 6; vg.gain.value = len > 1 ? 7 : 0;
-      vib.connect(vg); vg.connect(o.detune);
-      const o2 = ac.createOscillator(); o2.type = 'square'; o2.frequency.value = hz(m + 12) ; 
-      const g2 = ac.createGain(); g2.gain.value = 0.25; o2.connect(g2);
-      const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.13, t + 0.01);
-      g.gain.setValueAtTime(0.13, t + dur - 0.04); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-      o.connect(g); g2.connect(g); g.connect(this.lead);
-      [o, o2, vib].forEach(x => { x.start(t); x.stop(t + dur + 0.02); });
+    // lead
+    if (e.m) {
+      const m = e.m + (st === 0 ? 0 : 12), dur = e.len * sx;
+      const o = voice(m, dur, st === 0 ? 0.09 : 0.12, this.lead);
+      if (e.len >= 4) { const v = ac.createOscillator(), vg = ac.createGain(); v.frequency.value = 6; vg.gain.value = 18; v.connect(vg); vg.connect(o.detune); v.start(t + 0.08); v.stop(t + dur); }
+      if (st >= 2) voice(m - 12, dur, 0.07, this.lead, 'square');
+      if (st === 3) voice(m + 7, dur, 0.06, this.lead, 'sawtooth', 5); // twin harmony
     }
-    // drums: double bass 16ths, snare on 2 & 4, ride 8ths, crash on bar 1
+    // drums
     const kick = () => {
       const o = ac.createOscillator(), g = ac.createGain();
       o.frequency.setValueAtTime(130, t); o.frequency.exponentialRampToValueAtTime(45, t + 0.06);
@@ -230,20 +243,17 @@ const AU = {
       g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
       n.connect(f); f.connect(g); g.connect(this.mus); n.start(t, Math.random()); n.stop(t + dur + 0.02);
     };
-    if (s >= 32 || i % 4 === 0) kick();
-    if (i === 4 || i === 12) {
+    const snare = () => {
       noise(1800, 0.45, 0.16, 'bandpass');
       const o = ac.createOscillator(), g = ac.createGain(); o.type = 'triangle';
       o.frequency.setValueAtTime(220, t); o.frequency.exponentialRampToValueAtTime(140, t + 0.08);
       g.gain.setValueAtTime(0.3, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.1); o.connect(g); g.connect(this.mus); o.start(t); o.stop(t + 0.12);
-    }
-    if (i % 2 === 0) noise(8000, 0.06, 0.05);
-    if (i === 0 && bar % 2 === 0) noise(5000, 0.25, 1.2);
-    // bass follows root
-    if (gallop[i]) {
-      const o = ac.createOscillator(), g = ac.createGain(); o.type = 'triangle'; o.frequency.value = hz(root - 24);
-      g.gain.setValueAtTime(0.35, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.1); o.connect(g); g.connect(this.mus); o.start(t); o.stop(t + 0.12);
-    }
+    };
+    if (st === 0) { if (i % 8 === 0) kick(); if (e.k >= 48 && e.k % 2 === 0 && idx >= 64) snare(); } // build-up roll
+    else if (st === 1) { if (i % 4 === 0 || i % 4 === 3) kick(); if (i === 4 || i === 12) snare(); if (i % 2 === 0) noise(8000, 0.06, 0.05); }
+    else if (st === 2 || st === 3) { kick(); if (i === 4 || i === 12) snare(); if (i % 2 === 0) noise(6000, 0.08, 0.08); if (st === 3 && e.k >= 60) snare(); }
+    else if (st === 4) { if (e.k % 16 === 0) { kick(); noise(4000, 0.35, 1.5); } }
+    if (st > 0 && st < 4 && i === 0 && (e.k & 31) === 0) noise(5000, 0.25, 1.2);
   },
 };
 
