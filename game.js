@@ -138,22 +138,33 @@ const AU = {
     this.dly = ac.createDelay(); this.dly.delayTime.value = 0.1875;
     const fb = ac.createGain(); fb.gain.value = 0.35; this.dly.connect(fb); fb.connect(this.dly);
     this.dly.connect(this.mus);
-    // distorted guitar bus
-    const shaper = ac.createWaveShaper(), curve = new Float32Array(1024);
-    for (let i = 0; i < 1024; i++) { const x = i / 512 - 1; curve[i] = Math.tanh(x * 18) * 0.9; }
-    shaper.curve = curve; shaper.oversample = '4x';
-    this.gtr = ac.createGain(); this.gtr.gain.value = 0.9;
-    this.gtrF = ac.createBiquadFilter(); this.gtrF.type = 'lowpass'; this.gtrF.frequency.value = 2000; this.gtrF.Q.value = 0.8;
-    const cab = ac.createBiquadFilter(); cab.type = 'peaking'; cab.frequency.value = 900; cab.gain.value = -6;
-    const gOut = ac.createGain(); gOut.gain.value = 0.22;
-    this.gtr.connect(shaper); shaper.connect(this.gtrF); this.gtrF.connect(cab); cab.connect(gOut); gOut.connect(this.mus);
-    // lead bus: distortion + delay
-    const ls = ac.createWaveShaper(), lc = new Float32Array(1024);
-    for (let i = 0; i < 1024; i++) { const x = i / 512 - 1; lc[i] = Math.tanh(x * 6); }
-    ls.curve = lc; this.lead = ac.createGain();
-    const lf = ac.createBiquadFilter(); lf.type = 'lowpass'; lf.frequency.value = 4500;
-    const lo = ac.createGain(); lo.gain.value = 0.35;
-    this.lead.connect(ls); ls.connect(lf); lf.connect(lo); lo.connect(this.mus); lo.connect(this.dly);
+    // ---- guitar rig: pre-EQ -> asymmetric tube clip -> cab sim, two takes panned L/R ----
+    const mkCurve = (k, asym) => { const c = new Float32Array(2048); for (let i = 0; i < 2048; i++) { const x = i / 1024 - 1; c[i] = (Math.tanh(k * (x + asym)) - Math.tanh(k * asym)) * 0.85; } return c; };
+    const rig = (pan, drive, out) => {
+      const inp = ac.createGain();
+      const hp = ac.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 110;
+      const mid = ac.createBiquadFilter(); mid.type = 'peaking'; mid.frequency.value = 800; mid.gain.value = 6; mid.Q.value = 0.7;
+      const sh1 = ac.createWaveShaper(); sh1.curve = mkCurve(drive, 0.08); sh1.oversample = '4x';
+      const sh2 = ac.createWaveShaper(); sh2.curve = mkCurve(3, -0.05); sh2.oversample = '4x';
+      const notch = ac.createBiquadFilter(); notch.type = 'peaking'; notch.frequency.value = 420; notch.gain.value = -7; notch.Q.value = 1.2;
+      const pres = ac.createBiquadFilter(); pres.type = 'peaking'; pres.frequency.value = 2600; pres.gain.value = 5; pres.Q.value = 1;
+      const cab1 = ac.createBiquadFilter(); cab1.type = 'lowpass'; cab1.frequency.value = 5200; cab1.Q.value = 0.9;
+      const cab2 = ac.createBiquadFilter(); cab2.type = 'lowpass'; cab2.frequency.value = 7000;
+      const thump = ac.createBiquadFilter(); thump.type = 'lowshelf'; thump.frequency.value = 140; thump.gain.value = 4;
+      const g = ac.createGain(); g.gain.value = out;
+      const pn = ac.createStereoPanner ? ac.createStereoPanner() : ac.createGain(); if (pn.pan) pn.pan.value = pan;
+      inp.connect(hp); hp.connect(mid); mid.connect(sh1); sh1.connect(sh2); sh2.connect(notch); notch.connect(pres); pres.connect(cab1); cab1.connect(cab2); cab2.connect(thump); thump.connect(g); g.connect(pn); pn.connect(this.mus);
+      return inp;
+    };
+    this.gtrL = rig(-0.7, 22, 0.2); this.gtrR = rig(0.7, 20, 0.2);
+    this.gtr = this.gtrL; this.gtrF = { frequency: { setValueAtTime() {} } };
+    const leadIn = rig(0.1, 14, 0.3);
+    this.lead = ac.createGain(); this.lead.connect(leadIn);
+    const lsend = ac.createGain(); lsend.gain.value = 0.25; this.lead.connect(lsend); lsend.connect(this.dly);
+    // small room reverb for space
+    const rv = ac.createConvolver(), rl = ac.sampleRate * 1.6, ir = ac.createBuffer(2, rl, ac.sampleRate);
+    for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < rl; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / rl, 3); }
+    rv.buffer = ir; const rg = ac.createGain(); rg.gain.value = 0.18; leadIn.connect(rv); this.dly.connect(rv); rv.connect(rg); rg.connect(this.mus);
     this.dly.delayTime.value = 60 / 170 * 0.75;
     this.next = ac.currentTime + 0.1;
     setInterval(() => this.sched(), 25);
@@ -178,6 +189,46 @@ const AU = {
       if (this.musicOn) this.playStep(this.step, this.next);
       this.step++; this.next += this.stepDur || 0.14;
     }
+  },
+  pluck(m, t, dur, vol, dest, det = 0) {
+    const ac = this.ac, f = 440 * Math.pow(2, (m - 69) / 12);
+    const o = ac.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.detune.value = det;
+    const o2 = ac.createOscillator(); o2.type = 'square'; o2.frequency.value = f * 1.002; const g2 = ac.createGain(); g2.gain.value = 0.35; o2.connect(g2);
+    const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.004);
+    g.gain.exponentialRampToValueAtTime(vol * 0.6, t + Math.min(0.15, dur)); g.gain.setValueAtTime(vol * 0.6, t + Math.max(0.01, dur - 0.03)); g.gain.exponentialRampToValueAtTime(0.0005, t + dur);
+    o.connect(g); g2.connect(g); g.connect(dest); [o, o2].forEach(x => { x.start(t); x.stop(t + dur + 0.03); });
+  },
+  pick(t, dest, vol) {
+    const n = this.ac.createBufferSource(), f = this.ac.createBiquadFilter(), g = this.ac.createGain();
+    n.buffer = this.noiseBuf; f.type = 'bandpass'; f.frequency.value = 3000; f.Q.value = 0.8;
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.012);
+    n.connect(f); f.connect(g); g.connect(dest); n.start(t, Math.random()); n.stop(t + 0.02);
+  },
+  leadNote(m, t, dur, vol, o = {}) {
+    const ac = this.ac, f = 440 * Math.pow(2, (m - 69) / 12);
+    const osc = ac.createOscillator(); osc.type = 'sawtooth'; osc.frequency.value = f;
+    const osc2 = ac.createOscillator(); osc2.type = 'sawtooth'; osc2.frequency.value = f; osc2.detune.value = 7;
+    const det = ac.createGain(); det.gain.value = 1; det.connect(osc.detune); det.connect(osc2.detune);
+    const cst = ac.createConstantSource ? ac.createConstantSource() : null;
+    if (cst) {
+      cst.connect(det); cst.offset.setValueAtTime(o.bend ? -100 * o.bend : 0, t);
+      if (o.bend) cst.offset.setTargetAtTime(0, t + 0.05, 0.06); // bend up into the note
+      if (o.bend && dur > 0.6) { cst.offset.setValueAtTime(0, t + dur * 0.7); cst.offset.setTargetAtTime(-100 * o.bend, t + dur * 0.75, 0.08); } // release
+      cst.start(t); cst.stop(t + dur + 0.05);
+    }
+    if (o.vib) { // delayed, widening vibrato
+      const v = ac.createOscillator(), vg = ac.createGain(); v.frequency.value = 5.6;
+      vg.gain.setValueAtTime(0, t); vg.gain.linearRampToValueAtTime(0, t + Math.min(0.25, dur * 0.4)); vg.gain.linearRampToValueAtTime(28, t + dur);
+      v.connect(vg); vg.connect(det); v.start(t); v.stop(t + dur + 0.05);
+    }
+    const g = ac.createGain(), a = o.tap ? 0.003 : 0.006;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + a);
+    g.gain.exponentialRampToValueAtTime(vol * 0.75, t + Math.min(0.2, dur)); g.gain.setValueAtTime(vol * 0.75, t + Math.max(0.01, dur - 0.03)); g.gain.exponentialRampToValueAtTime(0.0005, t + dur);
+    let out = g;
+    if (o.pan && ac.createStereoPanner) { const p = ac.createStereoPanner(); p.pan.value = o.pan; g.connect(p); out = p; }
+    osc.connect(g); osc2.connect(g); out.connect(this.lead);
+    [osc, osc2].forEach(x => { x.start(t); x.stop(t + dur + 0.05); });
+    if (!o.tap) this.pick(t, this.lead, 0.04); else this.pick(t, this.lead, 0.02);
   },
   buildSong() {
     // Grieg - In the Hall of the Mountain King (public domain), metal arrangement.
@@ -218,17 +269,28 @@ const AU = {
     else if (st === 4) hitG = e.k % 16 === 0, gDur = sx * 15;
     else hitG = gal[i & 3] === 1;
     if (hitG) {
-      for (const iv of [0, 7, 12]) for (const d of [-7, 7]) voice(root + iv, gDur, st === 0 ? 0.06 : 0.11, this.gtr, 'sawtooth', d);
-      this.gtrF.frequency.setValueAtTime(gDur > sx * 2 ? 3600 : 1500, t);
+      const muted = gDur < sx * 2;
+      [[this.gtrL, 0, -4], [this.gtrR, 0.006 + Math.random() * 0.006, 5]].forEach(([bus, off, det]) => {
+        const pm = ac.createBiquadFilter(); pm.type = 'lowpass';
+        pm.frequency.setValueAtTime(muted ? 2200 : 6000, t + off); pm.frequency.exponentialRampToValueAtTime(muted ? 500 : 2500, t + off + Math.min(gDur, 0.5));
+        pm.connect(bus);
+        for (const iv of [0, 7, 12]) this.pluck(root + iv, t + off + iv * 0.0012, gDur, st === 0 ? 0.07 : 0.12, pm, det + (Math.random() - 0.5) * 6);
+        this.pick(t + off, pm, muted ? 0.05 : 0.08);
+      });
       voice(root - 12, Math.min(gDur, sx * 1.5), 0.32, this.mus, 'triangle');
     }
     // lead
     if (e.m) {
       const m = e.m + (st === 0 ? 0 : 12), dur = e.len * sx;
-      const o = voice(m, dur, st === 0 ? 0.09 : 0.12, this.lead);
-      if (e.len >= 4) { const v = ac.createOscillator(), vg = ac.createGain(); v.frequency.value = 6; vg.gain.value = 18; v.connect(vg); vg.connect(o.detune); v.start(t + 0.08); v.stop(t + dur); }
-      if (st >= 2) voice(m - 12, dur, 0.07, this.lead, 'square');
-      if (st === 3) voice(m + 7, dur, 0.06, this.lead, 'sawtooth', 5); // twin harmony
+      if (st === 3 && e.len >= 4) {
+        // tapping run: right-hand tap high, pull-offs to fretted notes (triad arpeggio, 16th triplets)
+        const tri = [m + 12, m + 7, m + 3 + (e.m === 69 || e.m === 76 ? 1 : 0), m + 7], n = Math.floor(dur / (sx * 2 / 3));
+        for (let k = 0; k < n; k++) this.leadNote(tri[k % 4], t + k * sx * 2 / 3, sx * 2 / 3 + 0.02, 0.11, { tap: k % 4 === 0 });
+      } else {
+        const bend = e.len >= 4 && st >= 1 ? 2 : (e.len === 2 && (e.k % 16) === 6 && st >= 2 ? 1 : 0);
+        this.leadNote(m, t, dur, st === 0 ? 0.08 : 0.12, { bend, vib: e.len >= 2 });
+        if (st === 3) this.leadNote(m + (e.m % 12 === 11 || e.m % 12 === 6 ? 4 : 3), t + 0.004, dur, 0.07, { bend, vib: e.len >= 2, pan: 0.5 });
+      }
     }
     // drums
     const kick = () => {
